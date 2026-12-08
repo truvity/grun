@@ -374,8 +374,14 @@ that owner, the organisation, so a new repository needs no change to the list
 of `acme` release on a tag); it must carry `workflows` or `refs`, since with
 neither it would admit every job, which is an organisation without a list, and
 `owner/name*` is not a pattern. All organisations of a stack share one selector, so
-the lists travel as one JSON variable keyed by organisation login
-(`ALLOW_LIST`; an organisation without a list is `null` in it); as soon as any
+the lists are one JSON text keyed by organisation login (an organisation without a
+list is `null` in it), built into the code asset of the selector and of the requeue
+at bundle time (esbuild `define` of `GRUN_ALLOW_LIST`), not into their environment:
+Lambda caps the environment at 4 KB and the list grows with every repository, while a
+code asset has no such ceiling. A changed list is a new asset, so a deploy updates both
+functions. The functions still read a plain `ALLOW_LIST` variable when no text is built
+in, so a stack deployed before the move keeps working; a synth test keeps every
+function's environment under 4096 bytes. As soon as any
 organisation has a list, a job from a login that is not in the file at all is
 refused (fail closed). `head_branch` alone is only a hint, because a branch can be
 named like a tag; the repository check is the hard part, `workflows` and

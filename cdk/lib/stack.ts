@@ -26,7 +26,7 @@ import {
   aws_stepfunctions as sfn,
 } from 'aws-cdk-lib';
 import { Construct } from 'constructs';
-import { DEFAULT_PERMISSIONS_BOUNDARY, DEFAULT_SHAPES, GrunConfig, allowList, costTags, orgCaps, qualifier, refTypeOrgs, stackName } from './config';
+import { DEFAULT_PERMISSIONS_BOUNDARY, DEFAULT_SHAPES, GrunConfig, allowListDefine, costTags, orgCaps, qualifier, refTypeOrgs, stackName } from './config';
 import { applyIdentityRules } from './iam';
 import { OrgRunners } from './org-runners';
 import { RunnerImage, retention } from './runner-image';
@@ -121,7 +121,7 @@ export class GrunStack extends Stack {
     // ---- provider selector: routing and the task cap
     const cap = config.costCap ?? {};
     const maxTasks = cap.maxConcurrentTasks ?? 20;
-    const allow = allowList(config);
+    const allowDefine = allowListDefine(config);
     this.hasOrgCaps = orgCaps(config) !== undefined;
     const selector = new nodejs.NodejsFunction(this, 'ProviderSelector', {
       description: 'Routes a job to the runner shape its label asks for and refuses it when the task cap is reached or the organisation does not allow it',
@@ -137,14 +137,13 @@ export class GrunStack extends Stack {
         ON_EXCEED: cap.onExceed ?? 'skip',
         SHAPE_LABELS: [...shapes].sort((a, b) => a.vcpu - b.vcpu || a.memoryGiB - b.memoryGiB).map((s) => s.label).join(','),
         STACK_NAME: name,
-        ...(allow ? { ALLOW_LIST: JSON.stringify(allow) } : {}),
         ...orgCapEnvironment(config),
       },
       logGroup: new logs.LogGroup(this, 'ProviderSelectorLogs', {
         retention: retention(config.logRetentionDays ?? 30),
         removalPolicy: RemovalPolicy.DESTROY,
       }),
-      bundling: { externalModules: ['@aws-sdk/*'], sourceMap: false },
+      bundling: { externalModules: ['@aws-sdk/*'], sourceMap: false, ...(allowDefine ? { define: allowDefine } : {}) },
     });
     selector.addToRolePolicy(
       new iam.PolicyStatement({
@@ -316,13 +315,12 @@ export class GrunStack extends Stack {
         CLUSTER_ARN: this.cluster.clusterArn,
         MAX_CONCURRENT_TASKS: String(maxTasks),
         MAX_JOB_AGE_MINUTES: '360',
-        // What the webhook handler gives its runners; the same routing and allow-list as the selector.
+        // What the webhook handler gives its runners; the same routing as the selector. The allow list is built into the bundle, as for the selector.
         IDLE_TIMEOUT_SECONDS: String((config.runner?.idleTimeoutMinutes ?? 5) * 60),
         SHAPE_LABELS: [...(config.shapes ?? DEFAULT_SHAPES)]
           .sort((a, b) => a.vcpu - b.vcpu || a.memoryGiB - b.memoryGiB)
           .map((s) => s.label)
           .join(','),
-        ...(allowList(config) ? { ALLOW_LIST: JSON.stringify(allowList(config)) } : {}),
         ...orgCapEnvironment(config),
         BUDGET_SECONDS: '200',
       },
@@ -330,7 +328,7 @@ export class GrunStack extends Stack {
         retention: retention(config.logRetentionDays ?? 30),
         removalPolicy: RemovalPolicy.DESTROY,
       }),
-      bundling: { externalModules: ['@aws-sdk/*'], sourceMap: false },
+      bundling: { externalModules: ['@aws-sdk/*'], sourceMap: false, ...(allowListDefine(config) ? { define: allowListDefine(config)! } : {}) },
     });
     for (const t of orgTargets) {
       t.orchestrator.grantStartExecution(fn);

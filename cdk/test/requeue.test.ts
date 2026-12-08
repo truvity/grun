@@ -218,6 +218,15 @@ describe('requeue: small parts', () => {
     expect(c.allow).toEqual({ a: null });
   });
 
+  it('reads the allow list built into the bundle', () => {
+    vi.stubGlobal('GRUN_ALLOW_LIST', '{"b":null}');
+    try {
+      expect(loadConfig({ TARGETS: '[{"org":"b"}]', CLUSTER_ARN: 'c' }).allow).toEqual({ b: null });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('runs a bounded number at once and stops when told', async () => {
     let active = 0;
     let peak = 0;

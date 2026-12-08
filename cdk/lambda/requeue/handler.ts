@@ -33,7 +33,7 @@ import {
   SFNClient,
   StartExecutionCommand,
 } from '@aws-sdk/client-sfn';
-import { AllowList, allowed, parseAllowList, parseOrgCaps, refTypeNeeded, route, runningTasksOf } from '../provider-selector/handler';
+import { AllowList, allowed, parseOrgCaps, readAllowList, refTypeNeeded, route, runningTasksOf } from '../provider-selector/handler';
 import { RefCheck, RefType, apiBase, appJwt, nextPage, resolveRefType } from '../provider-selector/refs';
 
 export interface Target {
@@ -138,7 +138,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): RequeueConfig {
     maxAttempts: n('MAX_ATTEMPTS', 5),
     maxIdleSeconds: n('IDLE_TIMEOUT_SECONDS', 300),
     shapeLabels: (env.SHAPE_LABELS ?? '').split(',').filter(Boolean),
-    allow: env.ALLOW_LIST ? parseAllowList(env.ALLOW_LIST) : undefined,
+    allow: readAllowList(env),
     ...(orgCaps && Object.keys(orgCaps).length > 0 ? { orgCaps, orgTagKey: env.ORG_TAG_KEY } : {}),
     budgetMs: n('BUDGET_SECONDS', 200) * 1000,
   };

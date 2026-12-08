@@ -97,6 +97,27 @@ export interface SelectorConfig {
 const WILDCARD_REPOSITORY = /^[^/\s*]+\/\*$/;
 const NAMED_REPOSITORY = /^[^/\s*]+\/[^/\s*]+$/;
 
+/**
+ * The allow list the stack built into this bundle: esbuild replaces GRUN_ALLOW_LIST with the
+ * JSON text at bundle time (the code asset has no 4 KB ceiling, a Lambda's environment has).
+ * Not defined when the code runs unbundled, as in a test, or when no organisation has a list.
+ */
+declare const GRUN_ALLOW_LIST: string | undefined;
+
+let memo: { text: string; value: AllowList } | undefined;
+
+/**
+ * The allow list of this function, or undefined when it has none: the text built into the
+ * bundle, else the plain ALLOW_LIST variable (a stack deployed before the list moved into the
+ * code). Parsed once per container: the text of a container never changes.
+ */
+export function readAllowList(env: NodeJS.ProcessEnv = process.env): AllowList | undefined {
+  const text = typeof GRUN_ALLOW_LIST === 'string' && GRUN_ALLOW_LIST !== '' ? GRUN_ALLOW_LIST : env.ALLOW_LIST;
+  if (!text) return undefined;
+  if (memo?.text !== text) memo = { text, value: parseAllowList(text) };
+  return memo.value;
+}
+
 /** Strict reader of the ALLOW_LIST variable: malformed JSON or a wrong shape throws. */
 export function parseAllowList(text: string): AllowList {
   let raw: unknown;
@@ -202,7 +223,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): SelectorConfig
     if (!v) throw new Error(`${k} is not set`);
     return v;
   };
-  const allow = env.ALLOW_LIST ? parseAllowList(env.ALLOW_LIST) : undefined;
+  const allow = readAllowList(env);
   const orgCaps = env.ORG_CAPS ? parseOrgCaps(env.ORG_CAPS) : undefined;
   const githubApps = env.GITHUB_APPS ? parseGithubApps(env.GITHUB_APPS) : undefined;
   if (orgCaps && Object.keys(orgCaps).length > 0 && !env.ORG_TAG_KEY) throw new Error('ORG_TAG_KEY is not set (ORG_CAPS needs it)');
