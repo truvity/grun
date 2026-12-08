@@ -218,6 +218,10 @@ describe('requeue: small parts', () => {
     expect(c.allow).toEqual({ a: null });
   });
 
+  it('fails when the stack expects an allow list and none is built in or set', () => {
+    expect(() => loadConfig({ TARGETS: '[{"org":"b"}]', CLUSTER_ARN: 'c', ALLOW_LIST_EXPECTED: '1' })).toThrow(/ALLOW_LIST_EXPECTED/);
+  });
+
   it('reads the allow list built into the bundle', () => {
     vi.stubGlobal('GRUN_ALLOW_LIST', '{"b":null}');
     try {

@@ -5,6 +5,7 @@ import { App } from 'aws-cdk-lib';
 import { Template } from 'aws-cdk-lib/assertions';
 import { parse } from 'yaml';
 import { GrunConfig, resolveCaFile, stackName, validate } from '../lib/config';
+import { LAMBDA_ENV_LIMIT, lambdaEnvBytes } from '../lib/env-size';
 import { GrunStack } from '../lib/stack';
 
 export const EXAMPLE = path.join(__dirname, '..', 'config', 'example.yaml');
@@ -48,23 +49,12 @@ export function definition(machine: any): string {
   return (d['Fn::Join'][1] as unknown[]).map((p) => (typeof p === 'string' ? p : '<ref>')).join('');
 }
 
-/** Lambda counts the bytes of every key and value; a CloudFormation intrinsic is an ARN of this many bytes once resolved. */
-const INTRINSIC_BYTES = 128;
-export const LAMBDA_ENV_LIMIT = 4096;
-
-function valueBytes(v: unknown): number {
-  if (typeof v === 'string') return Buffer.byteLength(v);
-  const join = (v as any)?.['Fn::Join'];
-  if (join) return (join[1] as unknown[]).reduce<number>((n, p) => n + valueBytes(p), 0) + Math.max(0, join[1].length - 1) * Buffer.byteLength(join[0]);
-  return INTRINSIC_BYTES;
-}
-
 /** The environment size of every Lambda of the template, as Lambda measures it, by logical id. */
 export function envSizes(json: any): Record<string, number> {
   const out: Record<string, number> = {};
   for (const [id, f] of resources(json, 'AWS::Lambda::Function')) {
     const vars: Record<string, unknown> = f.Properties.Environment?.Variables ?? {};
-    out[id] = Object.entries(vars).reduce((n, [k, v]) => n + Buffer.byteLength(k) + valueBytes(v), 0);
+    out[id] = lambdaEnvBytes(vars);
   }
   return out;
 }
@@ -112,4 +102,20 @@ export function bundledAllowList(t: Synth, construct: 'ProviderSelector' | 'Requ
   );
   const allow = JSON.parse(out);
   return allow ?? undefined;
+}
+
+export { LAMBDA_ENV_LIMIT };
+
+/** Four organisations with a list each, the first the large one: more targets, more App secrets, more lists. */
+export function fourOrgs(c: GrunConfig): void {
+  const first = c.orgs[0];
+  first.allow = bigAllowList(first.name);
+  for (const n of ['gadgets', 'sprockets']) {
+    const o = JSON.parse(JSON.stringify(first)) as GrunConfig['orgs'][number];
+    o.name = n;
+    o.sluisParameter = `/example/path/${n}-grun`;
+    o.webhook = { ...o.webhook, domainName: `runners-${n}.example.test`, certificateArn: `arn:partition:acm:eu-central-1:account-id:certificate/example-${n}` };
+    o.allow = bigAllowList(n, 12);
+    c.orgs.push(o);
+  }
 }

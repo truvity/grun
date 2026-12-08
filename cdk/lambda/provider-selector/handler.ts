@@ -108,12 +108,18 @@ let memo: { text: string; value: AllowList } | undefined;
 
 /**
  * The allow list of this function, or undefined when it has none: the text built into the
- * bundle, else the plain ALLOW_LIST variable (a stack deployed before the list moved into the
- * code). Parsed once per container: the text of a container never changes.
+ * bundle, else the plain ALLOW_LIST variable (kept by the stack for a while: an update can run
+ * the previous code with the new configuration). Parsed once per container: the text of a
+ * container never changes. The stack sets ALLOW_LIST_EXPECTED when any organisation has a list;
+ * then a missing list throws, so the invocation fails and admits nothing, where a missing list
+ * would otherwise admit everything.
  */
 export function readAllowList(env: NodeJS.ProcessEnv = process.env): AllowList | undefined {
   const text = typeof GRUN_ALLOW_LIST === 'string' && GRUN_ALLOW_LIST !== '' ? GRUN_ALLOW_LIST : env.ALLOW_LIST;
-  if (!text) return undefined;
+  if (!text) {
+    if (env.ALLOW_LIST_EXPECTED) throw new Error('ALLOW_LIST_EXPECTED is set but no allow list is built in and ALLOW_LIST is not set: refusing to run without it');
+    return undefined;
+  }
   if (memo?.text !== text) memo = { text, value: parseAllowList(text) };
   return memo.value;
 }

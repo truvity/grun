@@ -486,7 +486,22 @@ describe('readAllowList', () => {
     expect(readAllowList({ ALLOW_LIST: plain })).toEqual({ other: [{ repository: 'other/app' }] });
   });
 
-  it('has no list when neither is set', () => {
+  it('throws when the stack expects a list and none is built in or set, so nothing is admitted', () => {
+    expect(() => readAllowList({ ALLOW_LIST_EXPECTED: '1' })).toThrow(/ALLOW_LIST_EXPECTED/);
+    vi.stubGlobal('GRUN_ALLOW_LIST', '');
+    expect(() => readAllowList({ ALLOW_LIST_EXPECTED: '1' })).toThrow(/refusing to run/);
+    const base = { CLUSTER_ARN: 'c', MAX_CONCURRENT_TASKS: '1', ON_EXCEED: 'skip', SHAPE_LABELS: 'a', STACK_NAME: 's' };
+    expect(() => loadConfig({ ...base, ALLOW_LIST_EXPECTED: '1' })).toThrow(/ALLOW_LIST_EXPECTED/);
+  });
+
+  it('runs when the stack expects a list and one is built in or set', () => {
+    vi.stubGlobal('GRUN_ALLOW_LIST', built);
+    expect(readAllowList({ ALLOW_LIST_EXPECTED: '1' })).toHaveProperty('widgets', null);
+    vi.unstubAllGlobals();
+    expect(readAllowList({ ALLOW_LIST_EXPECTED: '1', ALLOW_LIST: plain })).toEqual({ other: [{ repository: 'other/app' }] });
+  });
+
+  it('has no list when neither is set and nothing is expected', () => {
     expect(readAllowList({})).toBeUndefined();
     vi.stubGlobal('GRUN_ALLOW_LIST', '');
     expect(readAllowList({})).toBeUndefined();
