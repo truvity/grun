@@ -9,6 +9,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import Ajv from 'ajv';
+import { globProblem } from '../lambda/provider-selector/glob';
 import { parse } from 'yaml';
 
 export interface Shape {
@@ -41,10 +42,18 @@ export interface AllowEntry {
   repository: string;
   /** Workflow names (exact, case-sensitive). Absent: any workflow of the repository. */
   workflows?: string[];
-  /** Globs over the job's head_branch, `*` matching any characters including `/`. Absent: any ref. */
+  /** Globs over the job's head_branch, `*` matching any characters but `/`, `**` any characters. Absent: any ref. */
   refs?: string[];
   /** Globs of the same kind the head_branch must match none of. Absent: none excluded. */
   refsExclude?: string[];
+  /**
+   * What the ref must be, `tag` and/or `branch`. head_branch is the bare name for a tag push and
+   * for a branch push; with refTypes the selector (and the requeue) list the repository's tags
+   * (Metadata permission) and take `tag` for a tag of the name at the job's commit, `branch` for no
+   * tag of the name, and refuse when they cannot tell. Costs a GitHub call per job this entry would
+   * admit, and gives the selector read access to the organisation's App secrets. Absent: any ref, no call.
+   */
+  refTypes?: ('tag' | 'branch')[];
 }
 
 export interface OrgConfig {
@@ -303,6 +312,10 @@ export function crossChecks(config: GrunConfig): string[] {
       if (e.repository.split('/')[0].toLowerCase() !== org.name.toLowerCase()) {
         problems.push(`orgs.${org.name}.allow: ${e.repository} is not a repository of ${org.name}`);
       }
+      for (const g of [...(e.refs ?? []), ...(e.refsExclude ?? [])]) {
+        const bad = globProblem(g);
+        if (bad) problems.push(`orgs.${org.name}.allow: ${e.repository}: ${bad}`);
+      }
       if (e.repository.endsWith('/*') && !e.workflows && !e.refs) {
         problems.push(`orgs.${org.name}.allow: ${e.repository} needs workflows or refs (with neither it admits every job: leave the organisation without allow)`);
       }
@@ -405,6 +418,14 @@ function runnerEnvNames(config: GrunConfig): Record<string, true> {
 export function allowList(config: GrunConfig): Record<string, AllowEntry[] | null> | undefined {
   if (!config.orgs.some((o) => o.allow)) return undefined;
   return Object.fromEntries(config.orgs.map((o) => [o.name.toLowerCase(), o.allow ?? null]));
+}
+
+/**
+ * The organisations with an allow entry that has refTypes: the selector reads their GitHub
+ * App secrets to ask which refs exist. Lowercase names, in file order.
+ */
+export function refTypeOrgs(config: GrunConfig): string[] {
+  return config.orgs.filter((o) => (o.allow ?? []).some((e) => e.refTypes)).map((o) => o.name);
 }
 
 export function taskRoleName(config: GrunConfig, org: string, shapeLabel: string): string {

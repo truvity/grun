@@ -13,7 +13,7 @@ exports[`summary > matches the reviewed shape of the stack 1`] = `
     "AWS::Budgets::Budget": 1,
     "AWS::CloudFormation::WaitCondition": 1,
     "AWS::CloudFormation::WaitConditionHandle": 1,
-    "AWS::CloudWatch::Alarm": 7,
+    "AWS::CloudWatch::Alarm": 8,
     "AWS::CloudWatch::Dashboard": 1,
     "AWS::CodeBuild::Project": 1,
     "AWS::DynamoDB::Table": 2,
