@@ -18,6 +18,7 @@ import {
   parseGithubApps,
   cachedTokens,
   parseOrgCaps,
+  readAllowList,
   refTypeNeeded,
   resetGithubCaches,
   route,
@@ -463,6 +464,53 @@ describe('parseAllowList', () => {
     ['the same organisation twice', '{"acme":null,"ACME":null}'],
   ])('throws on %s', (_n, text) => {
     expect(() => parseAllowList(text)).toThrow(/ALLOW_LIST/);
+  });
+});
+
+describe('readAllowList', () => {
+  const built = '{"acme":[{"repository":"acme/app","refs":["v[0-9]*"],"refTypes":["tag"]}],"widgets":null}';
+  const plain = '{"other":[{"repository":"other/app"}]}';
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('reads the list built into the bundle, ignoring the environment', () => {
+    vi.stubGlobal('GRUN_ALLOW_LIST', built);
+    const want = { acme: [{ repository: 'acme/app', refs: ['v[0-9]*'], refTypes: ['tag'] }], widgets: null };
+    expect(readAllowList({})).toEqual(want);
+    expect(readAllowList({ ALLOW_LIST: plain })).toEqual(want);
+  });
+
+  it('falls back to the plain ALLOW_LIST variable when nothing is built in (a stack deployed before the move)', () => {
+    expect(readAllowList({ ALLOW_LIST: plain })).toEqual({ other: [{ repository: 'other/app' }] });
+  });
+
+  it('has no list when neither is set', () => {
+    expect(readAllowList({})).toBeUndefined();
+    vi.stubGlobal('GRUN_ALLOW_LIST', '');
+    expect(readAllowList({})).toBeUndefined();
+  });
+
+  it('parses once for the same text and again when the text changes', () => {
+    vi.stubGlobal('GRUN_ALLOW_LIST', built);
+    const first = readAllowList({});
+    expect(readAllowList({})).toBe(first);
+    vi.stubGlobal('GRUN_ALLOW_LIST', '{"acme":null}');
+    expect(readAllowList({})).toEqual({ acme: null });
+  });
+
+  it('throws a clear error on a malformed built-in list or variable', () => {
+    vi.stubGlobal('GRUN_ALLOW_LIST', '{"acme":');
+    expect(() => readAllowList({})).toThrow(/ALLOW_LIST is not valid JSON/);
+    vi.unstubAllGlobals();
+    expect(() => readAllowList({ ALLOW_LIST: '[]' })).toThrow(/ALLOW_LIST must be a JSON object/);
+  });
+
+  it('is what loadConfig uses', () => {
+    vi.stubGlobal('GRUN_ALLOW_LIST', built);
+    const base = { CLUSTER_ARN: 'c', MAX_CONCURRENT_TASKS: '1', ON_EXCEED: 'skip', SHAPE_LABELS: 'a', STACK_NAME: 's' };
+    expect(loadConfig(base).allow).toHaveProperty('widgets', null);
   });
 });
 

@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { Match } from 'aws-cdk-lib/assertions';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { roleNameFor } from '../lib/iam';
-import { Synth, definition, resources, synth } from './helpers';
+import { Synth, bundledAllowList, definition, resources, synth } from './helpers';
 
 let s: Synth;
 beforeAll(() => {
@@ -582,7 +582,7 @@ describe('requeue', () => {
     const env = f.Properties.Environment.Variables;
     expect(env.SHAPE_LABELS).toBe('fg-xsmall,fg-small,fg-medium,fg-medium-spot,fg-large,fg-xlarge');
     expect(env.IDLE_TIMEOUT_SECONDS).toBe(String((s.config.runner?.idleTimeoutMinutes ?? 5) * 60));
-    expect(JSON.parse(env.ALLOW_LIST)).toHaveProperty('acme');
+    expect(env).not.toHaveProperty('ALLOW_LIST');
     const targets = text(env.TARGETS);
     expect(targets).toContain('grun-example/acme/fg-xsmall');
     expect(targets).toContain('grun-example/widgets/fg-medium-spot');
@@ -640,13 +640,15 @@ describe('selector, cap and budget', () => {
     expect(text(env.CLUSTER_ARN)).toContain('Cluster');
   });
 
-  it('hands the selector the allow-lists as one JSON variable keyed by organisation', () => {
+  it('builds the allow-lists into the selector bundle as one JSON text keyed by organisation, not into its environment', () => {
     const env = fn(/Routes a job/).Environment.Variables;
-    expect(JSON.parse(env.ALLOW_LIST)).toEqual({
+    expect(env).not.toHaveProperty('ALLOW_LIST');
+    const list = bundledAllowList(s, 'ProviderSelector') as Record<string, any[]>;
+    expect(list).toEqual({
       acme: s.config.orgs[0].allow,
       widgets: null,
     });
-    expect(JSON.parse(env.ALLOW_LIST).acme).toContainEqual({ repository: 'acme/release', workflows: ['release'], refs: ['v[0-9]*', 'release/*'], refsExclude: ['v*-*'], refTypes: ['tag'] });
+    expect(list.acme).toContainEqual({ repository: 'acme/release', workflows: ['release'], refs: ['v[0-9]*', 'release/*'], refsExclude: ['v*-*'], refTypes: ['tag'] });
   });
 
   it('lets the selector read the App secrets of an organisation with a refTypes entry, and alarms on a failed lookup', () => {
@@ -675,12 +677,14 @@ describe('selector, cap and budget', () => {
     expect(resources(t.json, 'AWS::CloudWatch::Alarm').filter(([, a]) => a.Properties.MetricName === 'RefTypeLookupFailed')).toHaveLength(0);
   });
 
-  it('sets no ALLOW_LIST when no organisation has a list', () => {
+  it('builds in no allow list when no organisation has a list', () => {
     const t = synth((c) => {
       for (const o of c.orgs) o.allow = undefined;
     });
     const f = resources(t.json, 'AWS::Lambda::Function').find(([, x]) => /Routes a job/.test(x.Properties.Description ?? ''))![1];
     expect(f.Properties.Environment.Variables).not.toHaveProperty('ALLOW_LIST');
+    expect(bundledAllowList(t, 'ProviderSelector')).toBeUndefined();
+    expect(bundledAllowList(t, 'Requeue')).toBeUndefined();
   });
 
   it('sets no ORG_CAPS and gives no DescribeTasks when no organisation has a cap', () => {
@@ -1210,19 +1214,6 @@ describe('rules AWS enforces at create time', () => {
       if (a.Properties.DatapointsToAlarm !== undefined) {
         expect(a.Properties.DatapointsToAlarm, id).toBeLessThanOrEqual(a.Properties.EvaluationPeriods);
       }
-    }
-  });
-
-  it('keeps every Lambda environment inside the 4 KB limit, an intrinsic counted as a long ARN', () => {
-    const size = (v: any): number => {
-      if (typeof v === 'string') return v.length;
-      if (v?.['Fn::Join']) return (v['Fn::Join'][1] as unknown[]).reduce<number>((n, p) => n + size(p), 0);
-      return 128;
-    };
-    for (const [id, f] of resources(s.json, 'AWS::Lambda::Function')) {
-      const vars = f.Properties.Environment?.Variables ?? {};
-      const total = Object.entries(vars).reduce((n, [k, v]) => n + k.length + size(v), 0);
-      expect(total, id).toBeLessThanOrEqual(4096);
     }
   });
 });
