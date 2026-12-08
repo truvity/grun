@@ -421,6 +421,18 @@ export function allowList(config: GrunConfig): Record<string, AllowEntry[] | nul
 }
 
 /**
+ * The esbuild `define` that builds the allow list into a Lambda bundle (read by `readAllowList`
+ * of the provider selector), or undefined without a list. The list does not travel in the
+ * function's environment: Lambda caps that at 4 KB and the list grows with the organisations.
+ * The value is the JSON text as a JavaScript string literal; esbuild's output hash then moves
+ * with the list, so a changed list is a new asset and a new function version.
+ */
+export function allowListDefine(config: GrunConfig): Record<string, string> | undefined {
+  const allow = allowList(config);
+  return allow ? { GRUN_ALLOW_LIST: JSON.stringify(JSON.stringify(allow)) } : undefined;
+}
+
+/**
  * The organisations with an allow entry that has refTypes: the selector reads their GitHub
  * App secrets to ask which refs exist. Lowercase names, in file order.
  */
