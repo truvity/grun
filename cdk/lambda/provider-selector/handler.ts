@@ -3,17 +3,24 @@
 // (2) refuses the job when the cluster already runs the configured maximum
 // number of tasks, and records that as a metric the stack alarms on, and
 // (3) before either, refuses a job the organisation's allow-list does not name
-// (repository, and when listed workflow and ref), recorded as a metric only, and
+// (repository, and when listed workflow, ref and ref type), recorded as a metric only, and
 // (4) refuses the job when its organisation already runs ITS maximum number of
 // tasks (a cap inside the shared one), so one organisation's burst cannot take
 // every slot from another's release.
 import { DescribeTasksCommand, ECSClient, ListTasksCommand } from '@aws-sdk/client-ecs';
+import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
+import { globMatches, globProblem } from './glob';
+import { GitHttpError, REF_TYPES, type RefCheck, type RefReason, type RefType, apiBase, appJwt, gitGetWith, installationToken, resolveRefType } from './refs';
+
+export type { RefType } from './refs';
+export { globMatches };
 
 export interface SelectorInput {
   payload: {
-    workflow_job?: { labels?: string[]; workflow_name?: string | null; head_branch?: string | null };
+    workflow_job?: { labels?: string[]; workflow_name?: string | null; head_branch?: string | null; head_sha?: string | null };
     repository?: { full_name?: string };
     organization?: { login?: string };
+    installation?: { id?: number };
   };
   /** provider construct path -> labels */
   providers: Record<string, string[]>;
@@ -36,11 +43,29 @@ export interface AllowEntry {
   repository: string;
   /** Workflow names, compared exactly (case-sensitive). */
   workflows?: string[];
-  /** Globs over workflow_job.head_branch (a tag name for a tag push); `*` matches any characters, `/` included. */
+  /** Globs over workflow_job.head_branch (a tag name for a tag push); see glob.ts (`*` stops at `/`, `**` crosses it, `[0-9]` is a class). */
   refs?: string[];
   /** Globs of the same kind the ref must match none of; checked after refs. Absent: no ref is excluded. */
   refsExclude?: string[];
+  /**
+   * What the ref must be: `tag`, `branch` or both. The webhook's head_branch is the bare name
+   * for a tag push and for a branch push; this asks GitHub (its tags, see refs.ts) and refuses
+   * the job when it cannot tell (fail closed). Absent: any ref, as before, and no GitHub call.
+   */
+  refTypes?: RefType[];
 }
+
+/** The App secrets of one organisation, as the selector reads them to ask GitHub about a ref. */
+export interface GithubApp {
+  githubSecretArn: string;
+  privateKeySecretArn: string;
+}
+
+/**
+ * Organisation login (lowercase) -> its GitHub App secrets. Only organisations with a
+ * `refTypes` row are in it; absent or missing: such a row admits nothing (fail closed).
+ */
+export type GithubApps = Record<string, GithubApp>;
 
 /**
  * Organisation login (lowercase) -> its allow-list. null: the organisation is
@@ -64,6 +89,8 @@ export interface SelectorConfig {
   orgCaps?: Record<string, number>;
   /** The tag the tasks of an organisation carry, whose value is the organisation's name. */
   orgTagKey?: string;
+  /** Where to find the Apps that answer "tag or branch" for an entry with `refTypes`. */
+  githubApps?: GithubApps;
 }
 
 /** An `owner/*` repository: every repository of the owner. */
@@ -99,7 +126,7 @@ export function parseAllowList(text: string): AllowList {
       if (typeof e !== 'object' || e === null || Array.isArray(e)) throw new Error(`ALLOW_LIST ${where} must be an object`);
       const o = e as Record<string, unknown>;
       for (const k of Object.keys(o)) {
-        if (!['repository', 'workflows', 'refs', 'refsExclude'].includes(k)) throw new Error(`ALLOW_LIST ${where} has unknown key ${k}`);
+        if (!['repository', 'workflows', 'refs', 'refsExclude', 'refTypes'].includes(k)) throw new Error(`ALLOW_LIST ${where} has unknown key ${k}`);
       }
       if (typeof o.repository !== 'string' || !(NAMED_REPOSITORY.test(o.repository) || WILDCARD_REPOSITORY.test(o.repository))) {
         throw new Error(`ALLOW_LIST ${where}.repository must be owner/name or owner/*`);
@@ -108,6 +135,17 @@ export function parseAllowList(text: string): AllowList {
       if (o.workflows !== undefined) entry.workflows = strings(o.workflows, `${where}.workflows`);
       if (o.refs !== undefined) entry.refs = strings(o.refs, `${where}.refs`);
       if (o.refsExclude !== undefined) entry.refsExclude = strings(o.refsExclude, `${where}.refsExclude`);
+      for (const g of [...(entry.refs ?? []), ...(entry.refsExclude ?? [])]) {
+        const bad = globProblem(g);
+        if (bad) throw new Error(`ALLOW_LIST ${where}: ${bad}`);
+      }
+      if (o.refTypes !== undefined) {
+        const types = strings(o.refTypes, `${where}.refTypes`);
+        const bad = types.find((t) => !REF_TYPES.includes(t as RefType));
+        if (bad !== undefined) throw new Error(`ALLOW_LIST ${where}.refTypes has unknown type ${bad} (tag or branch)`);
+        if (new Set(types).size !== types.length) throw new Error(`ALLOW_LIST ${where}.refTypes names a type twice`);
+        entry.refTypes = types as RefType[];
+      }
       if (WILDCARD_REPOSITORY.test(entry.repository) && !entry.workflows && !entry.refs) {
         throw new Error(`ALLOW_LIST ${where}: ${entry.repository} needs workflows or refs (without either, leave the organisation without a list)`);
       }
@@ -136,6 +174,28 @@ export function parseOrgCaps(text: string): Record<string, number> {
   return out;
 }
 
+/** Strict reader of the GITHUB_APPS variable: an object of organisation -> the ARNs of its App's two secrets. */
+export function parseGithubApps(text: string): GithubApps {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (e) {
+    throw new Error(`GITHUB_APPS is not valid JSON: ${(e as Error).message}`);
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new Error('GITHUB_APPS must be a JSON object keyed by organisation');
+  const out: GithubApps = {};
+  for (const [org, v] of Object.entries(raw)) {
+    const key = org.toLowerCase();
+    if (key in out) throw new Error(`GITHUB_APPS names organisation ${key} twice`);
+    const o = v as Record<string, unknown> | null;
+    if (typeof o !== 'object' || o === null || typeof o.githubSecretArn !== 'string' || !o.githubSecretArn || typeof o.privateKeySecretArn !== 'string' || !o.privateKeySecretArn) {
+      throw new Error(`GITHUB_APPS ${org} must have githubSecretArn and privateKeySecretArn`);
+    }
+    out[key] = { githubSecretArn: o.githubSecretArn, privateKeySecretArn: o.privateKeySecretArn };
+  }
+  return out;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): SelectorConfig {
   const need = (k: string): string => {
     const v = env[k];
@@ -144,6 +204,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): SelectorConfig
   };
   const allow = env.ALLOW_LIST ? parseAllowList(env.ALLOW_LIST) : undefined;
   const orgCaps = env.ORG_CAPS ? parseOrgCaps(env.ORG_CAPS) : undefined;
+  const githubApps = env.GITHUB_APPS ? parseGithubApps(env.GITHUB_APPS) : undefined;
   if (orgCaps && Object.keys(orgCaps).length > 0 && !env.ORG_TAG_KEY) throw new Error('ORG_TAG_KEY is not set (ORG_CAPS needs it)');
   return {
     clusterArn: need('CLUSTER_ARN'),
@@ -153,13 +214,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): SelectorConfig
     stackName: need('STACK_NAME'),
     ...(allow ? { allow } : {}),
     ...(orgCaps && Object.keys(orgCaps).length > 0 ? { orgCaps, orgTagKey: env.ORG_TAG_KEY } : {}),
+    ...(githubApps && Object.keys(githubApps).length > 0 ? { githubApps } : {}),
   };
-}
-
-/** A glob in which `*` matches any characters (`/` included) and nothing else is special. */
-export function globMatches(glob: string, value: string): boolean {
-  const re = glob.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*');
-  return new RegExp(`^${re}$`, 's').test(value);
 }
 
 /** `owner/name` equals the repository; `owner/*` matches any repository of the owner. Both lowercase-compared. */
@@ -173,17 +229,10 @@ function repositoryMatches(entry: string, repository: string | undefined): boole
   return e === repository;
 }
 
-/**
- * Whether the allow-list admits the job. With no list at all everything is
- * admitted. With a list, an organisation that is not in it is refused, one
- * marked unrestricted (null) is admitted, and otherwise the job's repository
- * must match an entry, and that entry's workflows and refs when it names them,
- * and none of its refsExclude: `v*` with refsExclude `v*-*` admits v1.2.3 and
- * not v1.2.3-rc.1, which the glob syntax alone cannot say. An entry `owner/*`
- * matches every repository of that owner, so a new repository of the organisation
- * needs no change to the list.
- */
-export function allowed(payload: SelectorInput['payload'], allow: AllowList | undefined): boolean {
+/** Stands for "whatever the ref's type turns out to be", to ask whether it matters. */
+const ANY_REF_TYPE = 'any';
+
+function admits(payload: SelectorInput['payload'], allow: AllowList | undefined, refType: RefType | typeof ANY_REF_TYPE | undefined): boolean {
   if (!allow || Object.keys(allow).length === 0) return true;
   const org = payload.organization?.login?.toLowerCase();
   if (!org || !(org in allow)) return false;
@@ -197,8 +246,36 @@ export function allowed(payload: SelectorInput['payload'], allow: AllowList | un
       repositoryMatches(e.repository, repository) &&
       (!e.workflows || (workflow !== undefined && e.workflows.includes(workflow))) &&
       (!e.refs || e.refs.some((g) => globMatches(g, ref))) &&
-      (!e.refsExclude || !e.refsExclude.some((g) => globMatches(g, ref))),
+      (!e.refsExclude || !e.refsExclude.some((g) => globMatches(g, ref))) &&
+      (!e.refTypes || refType === ANY_REF_TYPE || (refType !== undefined && e.refTypes.includes(refType))),
   );
+}
+
+/**
+ * Whether the allow-list admits the job. With no list at all everything is
+ * admitted. With a list, an organisation that is not in it is refused, one
+ * marked unrestricted (null) is admitted, and otherwise the job's repository
+ * must match an entry, and that entry's workflows and refs when it names them,
+ * and none of its refsExclude: `v*` with refsExclude `v*-*` admits v1.2.3 and
+ * not v1.2.3-rc.1, which the glob syntax alone cannot say. An entry `owner/*`
+ * matches every repository of that owner, so a new repository of the organisation
+ * needs no change to the list.
+ *
+ * An entry with `refTypes` also needs the type of the ref (`refType`), which the
+ * webhook does not carry (see refTypeNeeded): when it is not known (undefined) or not
+ * one of the entry's, the entry admits nothing. An entry without `refTypes` ignores it.
+ */
+export function allowed(payload: SelectorInput['payload'], allow: AllowList | undefined, refType?: RefType): boolean {
+  return admits(payload, allow, refType);
+}
+
+/**
+ * Whether the ref type decides this job: it would be admitted if only the type is right,
+ * and no entry that ignores the type admits it. Then the caller must find out (GitHub)
+ * before it calls allowed(); otherwise it must not spend the call.
+ */
+export function refTypeNeeded(payload: SelectorInput['payload'], allow: AllowList | undefined): boolean {
+  return admits(payload, allow, ANY_REF_TYPE) && !admits(payload, allow, undefined);
 }
 
 /**
@@ -268,15 +345,122 @@ function metric(name: string, stackName: string, extra: Record<string, unknown>)
   );
 }
 
-export async function select(input: SelectorInput, config: SelectorConfig, ecs: ECSClient = new ECSClient({})): Promise<SelectorResult> {
+/** What GitHub says about the job's ref; throws when it cannot be told. See refs.ts. */
+export type RefTypeLookup = (payload: SelectorInput['payload'], config: SelectorConfig) => Promise<RefCheck>;
+
+/** Installation tokens by installation and repository, until five minutes before they expire (a warm Lambda reuses them). Never logged. */
+const tokens = new Map<string, { token: string; expiresAtMs: number }>();
+const TOKEN_MARGIN_MS = 5 * 60_000;
+/** The App's id, domain and key by organisation, read from Secrets Manager at most this often per container. */
+const appCache = new Map<string, { domain?: string; appId: string; privateKey: string; atMs: number }>();
+const APP_TTL_MS = 15 * 60_000;
+const sm = new SecretsManagerClient({});
+
+/** Total time one lookup may take: the function's timeout is 10 s and the rest of the selection needs a little. */
+const LOOKUP_MS = 7_000;
+
+/** Test hook: how many installation tokens are cached. */
+export function cachedTokens(): number {
+  return tokens.size;
+}
+
+/** Test hook: forget the cached tokens and App secrets. */
+export function resetGithubCaches(): void {
+  tokens.clear();
+  appCache.clear();
+}
+
+/** Asks GitHub, as the organisation's App, whether the job's head_branch is a tag at the job's commit. Throws on any failure. */
+export async function githubRefType(payload: SelectorInput['payload'], config: SelectorConfig, fetchFn: typeof fetch = fetch): Promise<RefCheck> {
+  const org = payload.organization?.login?.toLowerCase();
+  const repository = payload.repository?.full_name;
+  const name = payload.workflow_job?.head_branch;
+  const sha = payload.workflow_job?.head_sha;
+  const installationId = payload.installation?.id;
+  if (!org || !repository || !name || !sha || !installationId) throw new Error('the webhook payload lacks the organisation, repository, head_branch, head_sha or installation');
+  const app = config.githubApps?.[org];
+  if (!app) throw new Error(`no GitHub App secrets are configured for ${org}`);
+  const signal = AbortSignal.timeout(LOOKUP_MS);
+  const key = `${installationId}/${repository.toLowerCase()}`;
+
+  /** The App's id, domain and key; read at most every APP_TTL_MS. A secret that is not JSON says so without quoting it. */
+  const credentials = async () => {
+    let creds = appCache.get(org);
+    if (creds && Date.now() - creds.atMs <= APP_TTL_MS) return creds;
+    const [gh, pk] = await Promise.all([
+      sm.send(new GetSecretValueCommand({ SecretId: app.githubSecretArn })),
+      sm.send(new GetSecretValueCommand({ SecretId: app.privateKeySecretArn })),
+    ]);
+    let g: { domain?: string; appId?: string | number };
+    try {
+      g = JSON.parse(gh.SecretString ?? '{}');
+    } catch {
+      throw new Error(`the GitHub App secret of ${org} is not valid JSON`);
+    }
+    if (!g || typeof g !== 'object' || !g.appId || !pk.SecretString) throw new Error(`the GitHub App secrets of ${org} are not set`);
+    creds = { domain: g.domain, appId: String(g.appId), privateKey: pk.SecretString, atMs: Date.now() };
+    appCache.set(org, creds);
+    return creds;
+  };
+  /** The installation token for the repository: the cached one while it has more than TOKEN_MARGIN_MS left, else a new one. */
+  const token = async (fresh: boolean) => {
+    const cached = fresh ? undefined : tokens.get(key);
+    if (cached && cached.expiresAtMs - Date.now() >= TOKEN_MARGIN_MS) return cached.token;
+    const creds = await credentials();
+    const t = await installationToken(apiBase(creds.domain), appJwt(creds.appId, creds.privateKey, Math.floor(Date.now() / 1000)), installationId, repository.split('/')[1], fetchFn, signal);
+    for (const [k, v] of tokens) if (v.expiresAtMs <= Date.now()) tokens.delete(k); // expired entries do not pile up in a warm container
+    tokens.set(key, t);
+    return t.token;
+  };
+
+  const check = async (tok: string) => resolveRefType(gitGetWith(apiBase((await credentials()).domain), tok, fetchFn, signal), repository, name, sha);
+  try {
+    return await check(await token(false));
+  } catch (e) {
+    // A token that GitHub refuses (revoked, or the App's permissions changed) is dropped and replaced once; a second refusal fails closed.
+    if (!(e instanceof GitHttpError) || (e.status !== 401 && e.status !== 403)) throw e;
+    tokens.delete(key);
+    appCache.delete(org); // the App's key may have been rotated too
+    return check(await token(true));
+  }
+}
+
+export async function select(
+  input: SelectorInput,
+  config: SelectorConfig,
+  ecs: ECSClient = new ECSClient({}),
+  lookup: RefTypeLookup = githubRefType,
+): Promise<SelectorResult> {
+  // The type of the ref, only for a job an entry with refTypes would decide; any failure is "unknown", which refuses.
+  const needed = refTypeNeeded(input.payload, config.allow);
+  let check: RefCheck | undefined;
+  let reason: RefReason | undefined;
+  const where = {
+    organization: input.payload.organization?.login,
+    repository: input.payload.repository?.full_name,
+    workflow: input.payload.workflow_job?.workflow_name,
+    ref: input.payload.workflow_job?.head_branch,
+    headSha: input.payload.workflow_job?.head_sha,
+  };
+  if (needed) {
+    try {
+      check = await lookup(input.payload, config);
+    } catch (e) {
+      reason = 'lookup_error';
+      // The message is ours or the SDK's and carries no token; the credentials are never put in one.
+      metric('RefTypeLookupFailed', config.stackName, { ...where, reason, error: String((e as Error)?.message ?? e) });
+    }
+  }
+  const refType = check && 'type' in check ? check.type : undefined;
   // Before routing and capacity: a refused job spends neither.
-  if (!allowed(input.payload, config.allow)) {
-    metric('AllowRefused', config.stackName, {
-      organization: input.payload.organization?.login,
-      repository: input.payload.repository?.full_name,
-      workflow: input.payload.workflow_job?.workflow_name,
-      ref: input.payload.workflow_job?.head_branch,
-    });
+  if (!allowed(input.payload, config.allow, refType)) {
+    if (needed && !reason) {
+      if (check && 'reason' in check) reason = check.reason;
+      else reason = refType === 'tag' ? 'ref_type_mismatch' : 'tag_not_found';
+    }
+    // A tag row that met a name with no tag: a branch run in a tag's clothes, or a tag not yet visible. Counted; no alarm.
+    if (reason === 'tag_not_found') metric('RefTypeTagNotFound', config.stackName, where);
+    metric('AllowRefused', config.stackName, { ...where, ...(needed ? { reason, refType: refType ?? 'unknown' } : {}) });
     return {};
   }
   const chosen = route(input, config.shapeLabels);

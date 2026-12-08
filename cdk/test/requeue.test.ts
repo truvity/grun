@@ -1,7 +1,7 @@
 import { DescribeTasksCommand, ECSClient, ListTasksCommand } from '@aws-sdk/client-ecs';
 import { ExecutionDoesNotExist } from '@aws-sdk/client-sfn';
 import { mockClient } from 'aws-sdk-client-mock';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   Execution,
   Free,
@@ -19,6 +19,7 @@ import {
   nextAttempt,
   orgRoom,
   pool,
+  refTypesOf,
   runOf,
   runnerInput,
   uncovered,
@@ -274,5 +275,52 @@ describe('orgRoom', () => {
     expect(loadConfig({ ...base, ORG_CAPS: '{"acme":2}', ORG_TAG_KEY: 'company' })).toMatchObject({ orgCaps: { acme: 2 }, orgTagKey: 'company' });
     expect(() => loadConfig({ ...base, ORG_CAPS: '{"acme":2}' })).toThrow('ORG_TAG_KEY');
     expect(loadConfig(base)).not.toHaveProperty('orgCaps');
+  });
+});
+
+describe('requeue: an allow entry with refTypes', () => {
+  const allow = { acme: [{ repository: 'acme/caller', workflows: ['release'], refs: ['v*'], refTypes: ['tag' as const] }] };
+  const c = { ...cfg, allow };
+  const rel = (id: number, extra: Partial<GitHubJob> = {}) => job(id, 600, ['fg-large'], 'queued', { workflow_name: 'release', head_branch: 'v1.2.3', head_sha: 'a'.repeat(40), ...extra });
+
+  it('requeues a job only when the type of its ref is known to be one of the entry\'s', async () => {
+    const sc = scanned(rel(1), rel(2));
+    expect(candidates(sc, target, c, NOW).map((x) => x.job.id)).toEqual([]);
+    expect(candidates(sc, target, c, NOW, new Map([[1, 'tag' as const], [2, 'branch' as const]])).map((x) => x.job.id)).toEqual([1]);
+    expect(candidates(sc, target, c, NOW, new Map([[1, undefined]])).map((x) => x.job.id)).toEqual([]);
+  });
+
+  it('asks GitHub once per repository, name and commit, and only for the jobs an entry with refTypes decides', async () => {
+    const asked: string[] = [];
+    const github = { refType: async (r: string, n: string, s: string) => (asked.push(`${r} ${n} ${s.slice(0, 4)}`), n === 'v1.2.3' ? { type: 'tag' as const } : { type: 'branch' as const }) };
+    const sc = scanned(rel(1), rel(2), rel(3, { head_branch: 'v9' }), rel(4, { workflow_name: 'CI' }), rel(5, { head_branch: 'main' }), rel(6, { head_sha: null }), rel(7, { status: 'in_progress' }));
+    const m = await refTypesOf(sc, 'acme', allow, github);
+    expect([...m.entries()]).toEqual([[1, 'tag'], [2, 'tag'], [3, 'branch']]);
+    expect(asked).toEqual(['acme/caller v1.2.3 aaaa', 'acme/caller v9 aaaa']);
+  });
+
+  it('leaves a job without a type when GitHub fails, so it is not requeued (fail closed)', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const github = { refType: async () => { throw new Error('HTTP 502'); } };
+    const m = await refTypesOf(scanned(rel(1)), 'acme', allow, github);
+    expect(m.get(1)).toBeUndefined();
+    expect(candidates(scanned(rel(1)), target, c, NOW, m)).toEqual([]);
+    const err = (vi.mocked(console.error).mock.calls.at(-1) ?? []).join(' ');
+    expect(err).toContain('"reason":"lookup_error"');
+    expect(err).toContain('"headSha":"aaaaaaaa');
+  });
+
+  it('refuses a tag at another commit than the job\'s, with a logged reason', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const m = await refTypesOf(scanned(rel(1)), 'acme', allow, { refType: async () => ({ reason: 'sha_mismatch' as const }) });
+    expect(m.get(1)).toBeUndefined();
+    expect(log.mock.calls.at(-1)!.join(' ')).toContain('"reason":"sha_mismatch"');
+    log.mockRestore();
+  });
+
+  it('asks nothing when no entry has refTypes', async () => {
+    const github = { refType: async () => { throw new Error('must not be called'); } };
+    const m = await refTypesOf(scanned(rel(1)), 'acme', { acme: [{ repository: 'acme/caller', refs: ['v*'] }] }, github);
+    expect(m.size).toBe(0);
   });
 });
