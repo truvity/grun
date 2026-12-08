@@ -1,5 +1,6 @@
 import * as path from 'node:path';
 import {
+  Annotations,
   CfnOutput,
   DefaultStackSynthesizer,
   Duration,
@@ -26,7 +27,8 @@ import {
   aws_stepfunctions as sfn,
 } from 'aws-cdk-lib';
 import { Construct } from 'constructs';
-import { DEFAULT_PERMISSIONS_BOUNDARY, DEFAULT_SHAPES, GrunConfig, allowListDefine, costTags, orgCaps, qualifier, refTypeOrgs, stackName } from './config';
+import { DEFAULT_PERMISSIONS_BOUNDARY, DEFAULT_SHAPES, GrunConfig, allowList, allowListDefine, costTags, orgCaps, qualifier, refTypeOrgs, stackName } from './config';
+import { LAMBDA_ENV_LIMIT, lambdaEnvBytes } from './env-size';
 import { applyIdentityRules } from './iam';
 import { OrgRunners } from './org-runners';
 import { RunnerImage, retention } from './runner-image';
@@ -45,6 +47,9 @@ function orgCapEnvironment(config: GrunConfig): Record<string, string> {
   const caps = orgCaps(config);
   return caps ? { ORG_CAPS: JSON.stringify(caps), ORG_TAG_KEY: costTags(config).companyKey } : {};
 }
+
+/** Room kept under the environment limit when the optional allow list copy is added. */
+const ENV_SLACK_BYTES = 256;
 
 export class GrunStack extends Stack {
   public readonly cluster: ecs.Cluster;
@@ -137,6 +142,7 @@ export class GrunStack extends Stack {
         ON_EXCEED: cap.onExceed ?? 'skip',
         SHAPE_LABELS: [...shapes].sort((a, b) => a.vcpu - b.vcpu || a.memoryGiB - b.memoryGiB).map((s) => s.label).join(','),
         STACK_NAME: name,
+        ...(allowDefine ? { ALLOW_LIST_EXPECTED: '1' } : {}),
         ...orgCapEnvironment(config),
       },
       logGroup: new logs.LogGroup(this, 'ProviderSelectorLogs', {
@@ -189,9 +195,10 @@ export class GrunStack extends Stack {
 
     // ---- the selector asks GitHub, as the organisation's App, whether a ref is a tag (allow entries with refTypes)
     this.addRefTypeLookup(config, name, selector);
+    this.addTransitionalAllowList(config, selector);
 
     // ---- a runner again for a job still queued after its runner went away
-    if (config.runner?.requeue ?? true) this.addRequeue(config, name, maxTasks);
+    if (config.runner?.requeue ?? true) this.addRequeue(config, name, maxTasks, allowDefine);
 
     // ---- failed image builds go to the same people
     this.addImageBuildAlert(name, image.buildProject());
@@ -255,6 +262,30 @@ export class GrunStack extends Stack {
   }
 
   /**
+   * Transitional: the selector, the admission gate, keeps the allow list in its environment as
+   * well as in its bundle (the bundle wins). An in-place update can run the previous code for a
+   * moment with the new configuration, and that code reads only the variable and admits
+   * everything without it. Remove this in a later release, once every stack runs code that
+   * reads the bundle. The copy is left out, with a warning, when it would not fit under the
+   * 4 KB limit of the function's environment.
+   */
+  private addTransitionalAllowList(config: GrunConfig, selector: nodejs.NodejsFunction): void {
+    const allow = allowList(config);
+    if (!allow) return;
+    const text = JSON.stringify(allow);
+    const env = this.resolve((selector.node.defaultChild as lambda.CfnFunction).environment) as { variables?: Record<string, unknown> };
+    const bytes = lambdaEnvBytes({ ...env.variables, ALLOW_LIST: text });
+    if (bytes > LAMBDA_ENV_LIMIT - ENV_SLACK_BYTES) {
+      Annotations.of(this).addWarningV2(
+        'grun:allow-list-env-copy-omitted',
+        `The allow list (${Buffer.byteLength(text)} bytes) does not fit the selector's environment with the rest (${bytes} of ${LAMBDA_ENV_LIMIT} bytes); only the copy in its code is set.`,
+      );
+      return;
+    }
+    selector.addEnvironment('ALLOW_LIST', text);
+  }
+
+  /**
    * For the organisations with an allow entry that has refTypes: the selector may read the two
    * secrets of the organisation's App (the requeue already reads them) to ask GitHub whether a
    * job's head_branch is a tag, and an alarm says when it could not (the job is then refused).
@@ -281,7 +312,7 @@ export class GrunStack extends Stack {
     }).addAlarmAction(new cwActions.SnsAction(this.alertTopic));
   }
 
-  private addRequeue(config: GrunConfig, name: string, maxTasks: number): void {
+  private addRequeue(config: GrunConfig, name: string, maxTasks: number, allowDefine: Record<string, string> | undefined): void {
     const orgTargets = config.orgs.map((org) => {
       const runners = this.orgs[org.name].runners;
       // The library keeps its state machine private; this is the only handle on it.
@@ -321,6 +352,7 @@ export class GrunStack extends Stack {
           .sort((a, b) => a.vcpu - b.vcpu || a.memoryGiB - b.memoryGiB)
           .map((s) => s.label)
           .join(','),
+        ...(allowDefine ? { ALLOW_LIST_EXPECTED: '1' } : {}),
         ...orgCapEnvironment(config),
         BUDGET_SECONDS: '200',
       },
@@ -328,7 +360,7 @@ export class GrunStack extends Stack {
         retention: retention(config.logRetentionDays ?? 30),
         removalPolicy: RemovalPolicy.DESTROY,
       }),
-      bundling: { externalModules: ['@aws-sdk/*'], sourceMap: false, ...(allowListDefine(config) ? { define: allowListDefine(config)! } : {}) },
+      bundling: { externalModules: ['@aws-sdk/*'], sourceMap: false, ...(allowDefine ? { define: allowDefine } : {}) },
     });
     for (const t of orgTargets) {
       t.orchestrator.grantStartExecution(fn);

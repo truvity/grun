@@ -376,12 +376,18 @@ neither it would admit every job, which is an organisation without a list, and
 `owner/name*` is not a pattern. All organisations of a stack share one selector, so
 the lists are one JSON text keyed by organisation login (an organisation without a
 list is `null` in it), built into the code asset of the selector and of the requeue
-at bundle time (esbuild `define` of `GRUN_ALLOW_LIST`), not into their environment:
+at bundle time (esbuild `define` of `GRUN_ALLOW_LIST`), rather than into their environment:
 Lambda caps the environment at 4 KB and the list grows with every repository, while a
 code asset has no such ceiling. A changed list is a new asset, so a deploy updates both
-functions. The functions still read a plain `ALLOW_LIST` variable when no text is built
-in, so a stack deployed before the move keeps working; a synth test keeps every
-function's environment under 4096 bytes. As soon as any
+functions. When any organisation has a list, both functions also get `ALLOW_LIST_EXPECTED`:
+a function that finds no list, built in or in `ALLOW_LIST`, then fails the invocation and
+admits nothing, where no list at all would admit every job. The selector, the admission gate,
+also keeps the plain `ALLOW_LIST` variable for now (the built-in list wins; the variable is
+left out, with a synth warning, when it would not fit the 4 KB limit with the rest of its
+environment): an in-place update can run the previous code with the new configuration for a
+moment, and that code reads only the variable. This copy is transitional and is removed in a
+later release, once every stack runs code that reads the built-in list. A synth test keeps
+every function's environment under 4096 bytes. As soon as any
 organisation has a list, a job from a login that is not in the file at all is
 refused (fail closed). `head_branch` alone is only a hint, because a branch can be
 named like a tag; the repository check is the hard part, `workflows` and
