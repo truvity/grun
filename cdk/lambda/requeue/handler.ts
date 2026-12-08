@@ -33,8 +33,8 @@ import {
   SFNClient,
   StartExecutionCommand,
 } from '@aws-sdk/client-sfn';
-import * as crypto from 'node:crypto';
-import { AllowList, allowed, parseAllowList, parseOrgCaps, route, runningTasksOf } from '../provider-selector/handler';
+import { AllowList, allowed, parseAllowList, parseOrgCaps, refTypeNeeded, route, runningTasksOf } from '../provider-selector/handler';
+import { RefCheck, RefType, apiBase, appJwt, nextPage, resolveRefType } from '../provider-selector/refs';
 
 export interface Target {
   org: string;
@@ -93,6 +93,7 @@ export interface GitHubJob {
   html_url: string;
   workflow_name?: string | null;
   head_branch?: string | null;
+  head_sha?: string | null;
 }
 
 export interface GitHubRunner {
@@ -110,6 +111,8 @@ export interface GitHub {
   /** Runs of the repository that are queued or in progress. */
   activeRuns(repo: string): Promise<number[]>;
   jobs(repo: string, runId: number): Promise<GitHubJob[]>;
+  /** What the repository's tags say about `name` at `sha` (see provider-selector/refs.ts); throws when they cannot be read. */
+  refType(repo: string, name: string, sha: string): Promise<RefCheck>;
   /** The organisation's registered runners; undefined when the App may not list them. */
   runners(): Promise<GitHubRunner[] | undefined>;
 }
@@ -227,12 +230,60 @@ export function uncovered(queued: Queued[], free: Free[]): Queued[] {
   return out;
 }
 
+/** The webhook payload the selector would have got for a job, as far as the allow-list and routing read it. */
+function payloadOf(repository: string, job: GitHubJob, org: string) {
+  return {
+    workflow_job: { labels: job.labels, workflow_name: job.workflow_name ?? null, head_branch: job.head_branch ?? null, head_sha: job.head_sha ?? null },
+    repository: { full_name: repository },
+    organization: { login: org },
+  };
+}
+
+/**
+ * The ref type of every scanned job an allow entry with refTypes would decide, asked of GitHub
+ * once per repository, name and commit. A lookup that fails leaves the job without a type, which
+ * refuses it (fail closed); the next round asks again.
+ */
+export async function refTypesOf(
+  scanned: { repository: string; job: GitHubJob }[],
+  org: string,
+  allow: AllowList | undefined,
+  github: Pick<GitHub, 'refType'>,
+): Promise<Map<number, RefType | undefined>> {
+  const out = new Map<number, RefType | undefined>();
+  const memo = new Map<string, Promise<RefType | undefined>>();
+  for (const { repository, job } of scanned) {
+    if (job.status !== 'queued' || !job.head_branch || !job.head_sha) continue;
+    if (!refTypeNeeded(payloadOf(repository, job, org), allow)) continue;
+    const key = [repository, job.head_branch, job.head_sha].join('\0');
+    let p = memo.get(key);
+    if (!p) {
+      const where = { org, repository, workflow: job.workflow_name, ref: job.head_branch, headSha: job.head_sha };
+      p = github
+        .refType(repository, job.head_branch, job.head_sha)
+        .then((c) => {
+          if ('reason' in c) console.log(JSON.stringify({ notice: 'Requeue: ref check refused the job', reason: c.reason, ...where }));
+          return 'type' in c ? c.type : undefined;
+        })
+        .catch((e) => {
+          console.error(JSON.stringify({ notice: 'Requeue: ref check refused the job', reason: 'lookup_error', ...where, error: String((e as Error)?.message ?? e) }));
+          return undefined;
+        });
+      memo.set(key, p);
+    }
+    out.set(job.id, await p);
+  }
+  return out;
+}
+
 /** The queued jobs of one organisation's scan that the stack serves, old enough and not too old. */
 export function candidates(
   scanned: { repository: string; job: GitHubJob }[],
   t: { org: string; providers: Record<string, string[]>; installationId: number },
   c: Pick<RequeueConfig, 'shapeLabels' | 'allow' | 'graceSeconds' | 'maxJobAgeMinutes'>,
   nowMs: number,
+  /** The type of each job's ref by job id, for the jobs an allow entry with refTypes decides (see refTypesOf); absent: unknown. */
+  refTypes: Map<number, RefType | undefined> = new Map(),
 ): Queued[] {
   const out: Queued[] = [];
   const seen = new Set<number>();
@@ -240,12 +291,8 @@ export function candidates(
     if (job.status !== 'queued' || seen.has(job.id)) continue;
     const age = nowMs - Date.parse(job.created_at);
     if (!(age >= c.graceSeconds * 1000) || age > c.maxJobAgeMinutes * 60_000) continue;
-    const payload = {
-      workflow_job: { labels: job.labels, workflow_name: job.workflow_name ?? null, head_branch: job.head_branch ?? null },
-      repository: { full_name: repository },
-      organization: { login: t.org },
-    };
-    if (!allowed(payload, c.allow)) continue;
+    const payload = payloadOf(repository, job, t.org);
+    if (!allowed(payload, c.allow, refTypes.get(job.id))) continue;
     const chosen = route({ payload, providers: t.providers }, c.shapeLabels);
     if (!chosen.provider || !chosen.labels) continue;
     seen.add(job.id);
@@ -272,16 +319,7 @@ export function runnerInput(q: Queued, maxIdleSeconds: number): RunnerInput {
 
 // ---- GitHub, as the organisation's App installation
 
-function appJwt(appId: string, privateKey: string, nowS: number): string {
-  const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString('base64url');
-  const body = `${b64({ alg: 'RS256', typ: 'JWT' })}.${b64({ iat: nowS - 60, exp: nowS + 540, iss: appId })}`;
-  const sig = crypto.createSign('RSA-SHA256').update(body).sign(privateKey).toString('base64url');
-  return `${body}.${sig}`;
-}
-
-export function apiBase(domain: string | undefined): string {
-  return !domain || domain === 'github.com' ? 'https://api.github.com' : `https://${domain}/api/v3`;
-}
+export { apiBase };
 
 /** Requests spent against the installation's rate limit, and what GitHub says is left of it. */
 export interface Budget {
@@ -343,6 +381,16 @@ export async function gitHubFor(
       return [...ids];
     },
     jobs: (repo, runId) => pages<GitHubJob>(`/repos/${repo}/actions/runs/${runId}/jobs?filter=latest`, 'jobs', 10),
+    refType: (repo, name, sha) =>
+      resolveRefType(
+        async (path) => {
+          const res = await call(token, path);
+          return { status: res.status, body: res.status === 200 ? await res.json() : undefined, next: res.status === 200 ? nextPage(res.headers.get('link'), base) : undefined };
+        },
+        repo,
+        name,
+        sha,
+      ),
     runners: async () => {
       try {
         return (await pages<{ name: string; status: string; busy: boolean; labels: { name: string }[] }>(`/orgs/${org}/actions/runners`, 'runners', 10)).map((r) => ({
@@ -498,7 +546,8 @@ async function scan(t: Target, c: RequeueConfig, github: GitHub, budget: Budget,
       console.error(JSON.stringify({ notice: 'Requeue: a repository could not be read', org: t.org, repository, error: String(e) }));
     }
   });
-  const queued = candidates(found, { org: t.org, providers: t.providers, installationId: github.installationId }, c, nowMs);
+  const refTypes = await refTypesOf(found, t.org, c.allow, github);
+  const queued = candidates(found, { org: t.org, providers: t.providers, installationId: github.installationId }, c, nowMs, refTypes);
   const running = await runningExecutions(sfn, t);
   const free = freeRunners(running, await github.runners(), nowMs, c.startingMinutes * 60_000);
   return { repositories: repositories.length, runs, queued, free, truncated };

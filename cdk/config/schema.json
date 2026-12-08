@@ -398,18 +398,25 @@
                   "items": { "type": "string", "minLength": 1 }
                 },
                 "refs": {
-                  "description": "Globs the job's head_branch must match (for a tag push it is the tag name): `*` matches any characters including `/`, nothing else is special; case-sensitive. Absent: any ref. A branch can be named like a tag, so this narrows and does not authenticate.",
+                  "description": "Globs the job's head_branch must match (for a tag push it is the tag name): `*` matches any characters but `/` (`v*` is not `v1/x`), `**` matches any characters including `/`, `[0-9]` one character of a class (letters, digits, `.`, `_`, ranges inside 0-9, a-z or A-Z; no negation), nothing else is special. A release tag pattern is `v[0-9]*` (`v*` also matches `vanilla` and `ver-335`); anchored at both ends, case-sensitive. Absent: any ref.",
                   "type": "array",
                   "minItems": 1,
                   "uniqueItems": true,
-                  "items": { "type": "string", "minLength": 1 }
+                  "items": { "type": "string", "minLength": 1, "pattern": "^(?:[^\\[]|\\[(?:[0-9]-[0-9]|[a-z]-[a-z]|[A-Z]-[A-Z]|[A-Za-z0-9._])+\\])*$" }
                 },
                 "refsExclude": {
-                  "description": "Globs of the same kind the job's head_branch must match none of, checked after refs: `refs: [\"v*\"]` with `refsExclude: [\"v*-*\"]` admits v1.2.3 and refuses v1.2.3-rc.1. Absent: no ref is excluded.",
+                  "description": "Globs of the same kind the job's head_branch must match none of, checked after refs: `refs: [\"v[0-9]*\"]` with `refsExclude: [\"v*-*\"]` admits v1.2.3 and refuses v1.2.3-rc.1. Absent: no ref is excluded.",
                   "type": "array",
                   "minItems": 1,
                   "uniqueItems": true,
-                  "items": { "type": "string", "minLength": 1 }
+                  "items": { "type": "string", "minLength": 1, "pattern": "^(?:[^\\[]|\\[(?:[0-9]-[0-9]|[a-z]-[a-z]|[A-Z]-[A-Z]|[A-Za-z0-9._])+\\])*$" }
+                },
+                "refTypes": {
+                  "description": "What the job's ref must be: `tag`, `branch` or both. head_branch is the bare name for a tag push and for a branch push. With refTypes the provider selector and the requeue list the repository's tags as the organisation's App (Metadata permission only) and take `tag` for a tag of that name at the job's head_sha and `branch` for no tag of that name; a tag of the name at another commit, any GitHub error and a repository with more than 1500 tags refuse the job (an AllowRefused line with the reason, and for a failed lookup a RefTypeLookupFailed metric and alarm). Use `[tag]` on every entry whose refs are tag patterns. Absent: any ref, no GitHub call.",
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": { "enum": ["tag", "branch"] }
                 }
               }
             }

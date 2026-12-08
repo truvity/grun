@@ -151,7 +151,7 @@ marked; everything else has the default shown. The schema is authoritative.
 | `orgs[].environment` | | extra variables for this organisation's tasks |
 | `orgs[].warm` | true | give this organisation the warm pools |
 | `orgs[].runnerGroup` | the organisation's default group | GitHub runner group the runners register in (see "Runner groups and labels") |
-| `orgs[].allow` | absent: unrestricted | non-empty list of `{repository: owner/name or owner/*, workflows?: [names], refs?: [globs], refsExclude?: [globs]}`: a runner is started only for a job of one of these repositories (see "Runner hygiene"). `owner/*` is every repository of the organisation and needs `workflows` or `refs` |
+| `orgs[].allow` | absent: unrestricted | non-empty list of `{repository: owner/name or owner/*, workflows?: [names], refs?: [globs], refsExclude?: [globs], refTypes?: [tag, branch]}`: a runner is started only for a job of one of these repositories (see "Runner hygiene"). `owner/*` is every repository of the organisation and needs `workflows` or `refs` |
 | `orgs[].maxConcurrentTasks` | absent: only the shared cap | the most runner tasks of this organisation at once, inside `costCap.maxConcurrentTasks` (see "Runner hygiene") |
 
 Default shapes (vCPU / memory GB / ephemeral disk GiB): `fg-large` 4 / 12 / 30, `fg-medium` 2 / 8 / 20,
@@ -340,22 +340,46 @@ as a job that waits, which the metric explains. When an entry has
 `workflows`, the job's `workflow_job.workflow_name` must equal one of them
 exactly (case-sensitive). When it has `refs`, the job's `workflow_job.head_branch`
 (the tag name for a tag push) must match one glob, in which `*` matches any
-characters including `/` and nothing else is special. When it has
-`refsExclude`, the ref must match none of those globs as well: `refs: ["v*"]`
+characters but `/` (one path segment: `v*` does not match `v1/x`), `**` matches any
+characters including `/`, `[0-9]` matches one character of a class (letters, digits, `.`, `_`, single
+characters and ranges such as `[a-f0-9]`; no negation; a `[` must be closed), and nothing else is special; a glob is
+anchored at both ends. A release tag pattern is `v[0-9]*`, which admits `v1.2.3` and not `vanilla`, `verify-x` or `ver-335`. When it has
+`refsExclude`, the ref must match none of those globs as well: `refs: ["v[0-9]*"]`
 with `refsExclude: ["v*-*"]` admits a stable tag `v1.2.3` and refuses
-`v1.2.3-rc.1`, which one glob cannot say. An organisation without
+`v1.2.3-rc.1`, which one glob cannot say. When it has `refTypes` (`[tag]`,
+`[branch]` or both), the ref must also be of that type, which the webhook does not
+say (`head_branch` is the bare name for a tag push and for a branch push). The selector
+lists the repository's tags as the organisation's App (`GET /repos/{r}/tags`, which needs
+only the Metadata permission every installation has; the token is minted for that one
+repository with `permissions: {metadata: read}`, cached until five minutes before it
+expires, and never logged), 100 a page, following `Link: rel="next"` page by page, at
+most 15 pages; more than that, or any page that fails, is a `lookup_error`, never "not
+found". `tag`: a tag of the name exists and its commit is the job's `head_sha`.
+`branch`: no tag has the name. A tag of the name at another commit refuses whatever the
+entry asks for, and so does any GitHub error or a repository with more than 1500 tags
+(fail closed). Every such refusal is one structured `AllowRefused` line with `reason`
+(`tag_not_found`, `sha_mismatch`, `ref_type_mismatch` or `lookup_error`),
+`organization`, `repository`, `workflow`, `ref` and `headSha`; a failed lookup also logs
+`RefTypeLookupFailed` and raises the alarm of that name on the alerts topic, and a tag
+row that finds no tag of the name counts `RefTypeTagNotFound` (no alarm). The requeue
+checks the same way every five minutes. The call is made only for a job an entry with
+`refTypes` would admit and no entry without it does, so a stack with no `refTypes`
+entry makes no call, reads no App secret and has no alarm for it. The stack gives the
+selector read access to the two App secrets (`GITHUB_APPS`) of the organisations that
+have such an entry, and only those; the secrets are read at most every 15 minutes per
+container. Absent `refTypes`: any ref, as before. An organisation without
 `allow` is unrestricted. A repository of `owner/*` matches every repository of
 that owner, the organisation, so a new repository needs no change to the list
-(`{repository: acme/*, workflows: [Release], refs: ["v*"]}` lets any repository
+(`{repository: acme/*, workflows: [Release], refs: ["v[0-9]*"]}` lets any repository
 of `acme` release on a tag); it must carry `workflows` or `refs`, since with
 neither it would admit every job, which is an organisation without a list, and
 `owner/name*` is not a pattern. All organisations of a stack share one selector, so
 the lists travel as one JSON variable keyed by organisation login
 (`ALLOW_LIST`; an organisation without a list is `null` in it); as soon as any
 organisation has a list, a job from a login that is not in the file at all is
-refused (fail closed). `head_branch` is only a hint, because a branch can be
-named like a tag; the repository check is the hard part and `workflows` and
-`refs` narrow it. The list does not govern warm runners: they bypass the
+refused (fail closed). `head_branch` alone is only a hint, because a branch can be
+named like a tag; the repository check is the hard part, `workflows` and
+`refs` narrow it, and `refTypes` is what tells a tag from a branch. The list does not govern warm runners: they bypass the
 selector and register at organisation level, so the runner group's repository
 access is what limits them.
 

@@ -80,6 +80,13 @@ func Validate(doc []byte) error {
 	}
 	verr := sch.Validate(inst)
 	if verr == nil {
+		// What a pattern cannot say: a glob's classes are well formed (see GlobProblem).
+		if bad := globProblems(v); len(bad) > 0 {
+			sort.Strings(bad)
+
+			return fmt.Errorf("invalid grun config:\n  %s", joinLines(bad))
+		}
+
 		return nil
 	}
 	var ve *jsonschema.ValidationError

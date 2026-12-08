@@ -137,6 +137,23 @@ describe('config', () => {
       expect(() => validate(withAllow([{ repository: 'acme/app', refs: ['v*'], refsExclude: ['v*-*'] }]))).not.toThrow();
     });
 
+    it('accepts the digit class in refs and refuses a malformed class', () => {
+      expect(() => validate(withAllow([{ repository: 'acme/app', refs: ['v[0-9]*', 'sdk-*/v[0-9]*'], refsExclude: ['v[0-9]*-*'] }]))).not.toThrow();
+      for (const bad of ['v[0-9', 'v[]', 'v[^0-9]*', 'v[9-0]*', 'v[.-9]*', 'v[.-_]*']) {
+        expect(() => validate(withAllow([{ repository: 'acme/app', refs: [bad] }]))).toThrow();
+        expect(() => validate(withAllow([{ repository: 'acme/app', refsExclude: [bad] }]))).toThrow();
+      }
+    });
+
+    it('accepts refTypes (tag, branch or both) and refuses other values, an empty list and a repeat', () => {
+      expect(() => validate(withAllow([{ repository: 'acme/app', refs: ['v*'], refTypes: ['tag'] }]))).not.toThrow();
+      expect(() => validate(withAllow([{ repository: 'acme/app', refTypes: ['tag', 'branch'] }]))).not.toThrow();
+      expect(() => validate(withAllow([{ repository: 'acme/*', workflows: ['Release'], refs: ['v*'], refTypes: ['tag'] }]))).not.toThrow();
+      for (const bad of [[], ['Tag'], ['release'], ['tag', 'tag'], [''], 'tag']) {
+        expect(() => validate(withAllow([{ repository: 'acme/app', refs: ['v*'], refTypes: bad }]))).toThrow();
+      }
+    });
+
     it('refuses an empty list, an entry without a repository, unknown keys and empty narrowing lists', () => {
       for (const bad of [
         [],

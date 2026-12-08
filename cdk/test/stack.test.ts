@@ -646,7 +646,33 @@ describe('selector, cap and budget', () => {
       acme: s.config.orgs[0].allow,
       widgets: null,
     });
-    expect(JSON.parse(env.ALLOW_LIST).acme).toContainEqual({ repository: 'acme/release', workflows: ['release'], refs: ['v*', 'release/*'], refsExclude: ['v*-*'] });
+    expect(JSON.parse(env.ALLOW_LIST).acme).toContainEqual({ repository: 'acme/release', workflows: ['release'], refs: ['v[0-9]*', 'release/*'], refsExclude: ['v*-*'], refTypes: ['tag'] });
+  });
+
+  it('lets the selector read the App secrets of an organisation with a refTypes entry, and alarms on a failed lookup', () => {
+    const env = fn(/Routes a job/).Environment.Variables;
+    const apps = text(env.GITHUB_APPS);
+    expect(apps).toContain('acmeRunnersSecretsGitHub');
+    expect(apps).toContain('acmeRunnersSecretsGitHubPrivateKey');
+    expect(apps).not.toContain('widgets');
+    const p = resources(s.json, 'AWS::IAM::Policy').find(([id]) => id.startsWith('ProviderSelectorServiceRoleDefaultPolicy'))![1];
+    const read = (p.Properties.PolicyDocument.Statement as { Action: string[] | string; Resource: unknown }[]).filter((x) => JSON.stringify(x.Action).includes('secretsmanager:GetSecretValue'));
+    expect(JSON.stringify(read)).toContain('acme');
+    expect(JSON.stringify(read)).not.toContain('widgets');
+    const alarms = resources(s.json, 'AWS::CloudWatch::Alarm').filter(([, a]) => a.Properties.MetricName === 'RefTypeLookupFailed');
+    expect(alarms).toHaveLength(1);
+    expect(alarms[0][1].Properties.Namespace).toBe('Grun');
+  });
+
+  it('adds no variable, no secret read and no alarm when no entry has refTypes (the template is as before)', () => {
+    const t = synth((c) => {
+      for (const o of c.orgs) for (const e of o.allow ?? []) delete e.refTypes;
+    });
+    const f = resources(t.json, 'AWS::Lambda::Function').find(([, x]) => /Routes a job/.test(x.Properties.Description ?? ''))![1];
+    expect(f.Properties.Environment.Variables).not.toHaveProperty('GITHUB_APPS');
+    const p = resources(t.json, 'AWS::IAM::Policy').find(([id]) => id.startsWith('ProviderSelectorServiceRoleDefaultPolicy'))![1];
+    expect(JSON.stringify(p.Properties.PolicyDocument)).not.toContain('secretsmanager');
+    expect(resources(t.json, 'AWS::CloudWatch::Alarm').filter(([, a]) => a.Properties.MetricName === 'RefTypeLookupFailed')).toHaveLength(0);
   });
 
   it('sets no ALLOW_LIST when no organisation has a list', () => {

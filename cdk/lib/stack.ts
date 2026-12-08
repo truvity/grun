@@ -26,7 +26,7 @@ import {
   aws_stepfunctions as sfn,
 } from 'aws-cdk-lib';
 import { Construct } from 'constructs';
-import { DEFAULT_PERMISSIONS_BOUNDARY, DEFAULT_SHAPES, GrunConfig, allowList, costTags, orgCaps, qualifier, stackName } from './config';
+import { DEFAULT_PERMISSIONS_BOUNDARY, DEFAULT_SHAPES, GrunConfig, allowList, costTags, orgCaps, qualifier, refTypeOrgs, stackName } from './config';
 import { applyIdentityRules } from './iam';
 import { OrgRunners } from './org-runners';
 import { RunnerImage, retention } from './runner-image';
@@ -188,6 +188,9 @@ export class GrunStack extends Stack {
       });
     }
 
+    // ---- the selector asks GitHub, as the organisation's App, whether a ref is a tag (allow entries with refTypes)
+    this.addRefTypeLookup(config, name, selector);
+
     // ---- a runner again for a job still queued after its runner went away
     if (config.runner?.requeue ?? true) this.addRequeue(config, name, maxTasks);
 
@@ -250,6 +253,33 @@ export class GrunStack extends Stack {
         conditions: { ArnEquals: { 'ecs:cluster': this.cluster.clusterArn } },
       }),
     );
+  }
+
+  /**
+   * For the organisations with an allow entry that has refTypes: the selector may read the two
+   * secrets of the organisation's App (the requeue already reads them) to ask GitHub whether a
+   * job's head_branch is a tag, and an alarm says when it could not (the job is then refused).
+   * Nothing is added when no entry has refTypes.
+   */
+  private addRefTypeLookup(config: GrunConfig, name: string, selector: nodejs.NodejsFunction): void {
+    const names = refTypeOrgs(config);
+    if (names.length === 0) return;
+    const apps: Record<string, { githubSecretArn: string; privateKeySecretArn: string }> = {};
+    for (const org of names) {
+      const s = this.orgs[org].secrets;
+      s.github.grantRead(selector);
+      s.privateKey.grantRead(selector);
+      apps[org.toLowerCase()] = { githubSecretArn: s.github.secretArn, privateKeySecretArn: s.privateKey.secretArn };
+    }
+    selector.addEnvironment('GITHUB_APPS', this.toJsonString(apps));
+    new cloudwatch.Alarm(this, 'RefTypeLookupFailed', {
+      alarmDescription: `${name}: the provider selector could not tell whether a job's ref is a tag, so it refused the job (GitHub error, or an App that cannot read the repository's tags); a release may be waiting`,
+      metric: new cloudwatch.Metric({ namespace: 'Grun', metricName: 'RefTypeLookupFailed', dimensionsMap: { Stack: name }, statistic: 'Sum', period: Duration.minutes(5) }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    }).addAlarmAction(new cwActions.SnsAction(this.alertTopic));
   }
 
   private addRequeue(config: GrunConfig, name: string, maxTasks: number): void {
