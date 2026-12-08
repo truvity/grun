@@ -14,7 +14,7 @@ Tags `vX.Y.Z` version the repository. The Go module
 
 ### Fixed
 
-- **Lambda environment variables could exceed the 4 KB limit as the allow list grew.** The allow list is now built into the code asset of the provider selector and the requeue (esbuild `define`, because the asset has no such ceiling and the output hash then follows the list) instead of the `ALLOW_LIST` variable, which both functions still read when no list is built in. A synth test fails, naming the function and its size, when any function's environment reaches 4096 bytes, with a large allow list; another proves the bundled list equals the configured one.
+- **Lambda environment variables could exceed the 4 KB limit as the allow list grew.** The allow list is now built into the code asset of the provider selector and the requeue (esbuild `define`, because the asset has no such ceiling and the output hash then follows the list) instead of the `ALLOW_LIST` variable. Both functions still read that variable when no list is built in, and fail the invocation (admit nothing) when the stack expects a list (`ALLOW_LIST_EXPECTED`) and finds none. The selector keeps the variable as a transitional copy, left out with a synth warning when it would not fit; it is removed in a later release, once every stack runs the new code; the requeue no longer has it. A synth test fails, naming the function and its size, when any function's environment reaches 4096 bytes, with a large allow list; another proves the bundled list equals the configured one.
 
 ## v0.4.0
 

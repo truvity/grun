@@ -640,9 +640,13 @@ describe('selector, cap and budget', () => {
     expect(text(env.CLUSTER_ARN)).toContain('Cluster');
   });
 
-  it('builds the allow-lists into the selector bundle as one JSON text keyed by organisation, not into its environment', () => {
+  it('builds the allow-lists into the selector bundle as one JSON text keyed by organisation', () => {
     const env = fn(/Routes a job/).Environment.Variables;
-    expect(env).not.toHaveProperty('ALLOW_LIST');
+    expect(env.ALLOW_LIST_EXPECTED).toBe('1');
+    // Transitional: the selector also keeps the plain variable, equal to the built-in list; the bundle wins.
+    expect(JSON.parse(env.ALLOW_LIST)).toEqual(bundledAllowList(s, 'ProviderSelector'));
+    expect(fn(/Starts a runner again/).Environment.Variables).not.toHaveProperty('ALLOW_LIST');
+    expect(fn(/Starts a runner again/).Environment.Variables.ALLOW_LIST_EXPECTED).toBe('1');
     const list = bundledAllowList(s, 'ProviderSelector') as Record<string, any[]>;
     expect(list).toEqual({
       acme: s.config.orgs[0].allow,
@@ -683,6 +687,7 @@ describe('selector, cap and budget', () => {
     });
     const f = resources(t.json, 'AWS::Lambda::Function').find(([, x]) => /Routes a job/.test(x.Properties.Description ?? ''))![1];
     expect(f.Properties.Environment.Variables).not.toHaveProperty('ALLOW_LIST');
+    expect(f.Properties.Environment.Variables).not.toHaveProperty('ALLOW_LIST_EXPECTED');
     expect(bundledAllowList(t, 'ProviderSelector')).toBeUndefined();
     expect(bundledAllowList(t, 'Requeue')).toBeUndefined();
   });
