@@ -6,6 +6,10 @@ Tags `vX.Y.Z` version the repository. The Go module
 `github.com/truvity/grun/cdk/config` is versioned by its own tags,
 `cdk/config/vX.Y.Z`.
 
+## v0.4.3
+
+- Dependency updates.
+
 ## v0.4.2
 
 - **An allow-list entry can say what its ref must be: `refTypes: [tag]`, `[branch]` or both.** `workflow_job.head_branch` is the bare name for a tag push and for a branch push, and nothing in the webhook tells them apart, so with `refTypes` the provider selector lists the repository's tags as the organisation's App (`GET /repos/{r}/tags`, the Metadata permission every installation has: no new App permission; a token for the one repository with `permissions: {metadata: read}`, cached until five minutes before it expires; the listing is read by `Link: rel="next"`, 100 a page, at most 15 pages). `tag` admits a job only when a tag of that name exists at the job's `head_sha`; `branch` admits it only when no tag has that name. A tag of the name at another commit, any GitHub error and more than 1500 tags refuse (fail closed), each with one structured `AllowRefused` line carrying `reason` (`tag_not_found`, `sha_mismatch`, `ref_type_mismatch`, `lookup_error`), repository, workflow, ref and head_sha, never a token. A 401 or 403 from the listing drops the cached token and App secret, mints a new token and retries once; `Grun` / `RefTypeTagNotFound` counts a tag row that finds no tag of the name (no alarm); a secret that is not JSON fails with a fixed message. The requeue checks the same way before it starts a runner for a queued job. **Absent: any ref, no GitHub call, as before.** The call is made only for a job an entry with `refTypes` would admit and no entry without it does.
