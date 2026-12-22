@@ -75,6 +75,20 @@ export class RunnerImage extends Construct {
       RunnerImageComponent.githubRunner(
         !img.runnerVersion || img.runnerVersion === 'latest' ? RunnerVersion.latest() : RunnerVersion.specific(img.runnerVersion),
       ),
+      // Delete what a Fargate runner never runs, so it carries no findings:
+      // the npm bundled with the runner's Node copies (actions and the hooks
+      // run `node` itself; a job's npm comes from its own toolchain) and the
+      // base image's container daemon side (a task cannot run a daemon; the
+      // docker client and buildx stay). After githubRunner, which unpacks the
+      // runner and its externals/ again.
+      RunnerImageComponent.custom({
+        name: 'PruneUnused',
+        commands: [
+          'rm -rf /home/runner/externals/node*/lib/node_modules/npm',
+          'rm -f /home/runner/externals/node*/bin/npm /home/runner/externals/node*/bin/npx /home/runner/externals/node*/bin/corepack',
+          'rm -f /usr/bin/dockerd /usr/bin/containerd /usr/bin/ctr /usr/bin/containerd-shim* /usr/bin/runc /usr/bin/docker-proxy /usr/bin/docker-init',
+        ],
+      }),
     ];
     // grun-agent (agent/): the per-job sampler and the runner's warnings and errors,
     // started and stopped by the job hooks, run by the runner's own Node.

@@ -438,6 +438,17 @@ describe('runner image', () => {
     expect(spec.indexOf('job-completed-hook-user.sh')).toBeLessThan(spec.lastIndexOf('chown -R runner:runner /home/runner'));
   });
 
+  it('deletes the npm copies and the container daemon after unpacking the runner, and keeps the rest', () => {
+    const spec = text(project().Source.BuildSpec);
+    const prune = spec.indexOf('rm -rf /home/runner/externals/node*/lib/node_modules/npm');
+    expect(prune).toBeGreaterThan(spec.indexOf('actions-runner-linux'));
+    expect(spec).toContain('/home/runner/externals/node*/bin/npx');
+    expect(spec).toContain('/usr/bin/dockerd /usr/bin/containerd /usr/bin/ctr /usr/bin/containerd-shim*');
+    // Node itself runs the actions and grun-agent; the docker client stays.
+    expect(spec).not.toMatch(/rm [^\n"]*externals\/node[*0-9]*(\/bin\/node)?(\s|"|\\)/);
+    expect(spec).not.toMatch(/rm [^\n"]*\/usr\/(local\/)?bin\/docker(\s|"|\\)/);
+  });
+
   it('trusts the private CA', () => {
     const spec = text(project().Source.BuildSpec);
     expect(spec).toContain('update-ca-certificates');
