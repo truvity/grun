@@ -2,7 +2,7 @@ module github.com/truvity/grun/cdk/config
 
 go 1.27
 
-toolchain go1.27.3
+toolchain go1.27.5
 
 require (
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
