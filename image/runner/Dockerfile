@@ -259,7 +259,7 @@ RUN ARCH=$(dpkg --print-architecture) \
 # refuses even for root) and downloads an arch-opaque URL — useless
 # under a QEMU multi-arch build.
 # renovate: datasource=github-releases depName=jetify-com/devbox
-ARG DEVBOX_VERSION=0.23.2
+ARG DEVBOX_VERSION=0.23.1
 RUN ARCH=$(dpkg --print-architecture) \
  && F="devbox_${DEVBOX_VERSION}_linux_${ARCH}.tar.gz" \
  && cd /tmp \
