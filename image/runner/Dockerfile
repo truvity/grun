@@ -30,6 +30,13 @@
 # and CVE pickup). EVERY version ARG here needs a `# renovate:` line
 # directly above it; a pin without one is invisible, and invisible is
 # indistinguishable from current.
+#
+# Base images are pinned by tag AND multi-arch index digest; renovate moves
+# both together. Every downloaded tool is checked against the checksum file
+# its own publisher ships, fetched in the same build, so a version bump
+# needs no hand-edited hash. That catches a truncated or corrupted download
+# and a swapped asset whose checksum file was not swapped with it; it does
+# not protect against a publisher whose release is compromised as a whole.
 
 # PINNED, annotated (it replaced a `latest` exception): `latest` was
 # invisible to renovate, so upstream runner (and its CVE) pickups
@@ -38,7 +45,7 @@
 # ships it. The runner version also bounds how long a runner is
 # accepted by GitHub, so the pin must not lag upstream.
 # renovate: datasource=docker depName=ghcr.io/actions/actions-runner
-ARG RUNNER_VERSION=2.338.1
+ARG RUNNER_VERSION=2.338.1@sha256:e275409999c37162649aa050ca573f03eab2eabcb3a1e7fcc47548de6b4f9690
 
 # The nix substituter list baked into the image: the public upstream only,
 # so the image names nothing cluster-shaped. An in-cluster cache is set at
@@ -60,7 +67,7 @@ ARG NIX_SUBSTITUTERS="https://cache.nixos.org/"
 # as a version error. hack/nix-parity.sh refuses a release where the two
 # disagree.
 # renovate: datasource=github-releases depName=NixOS/nix
-ARG NIX_VERSION=2.35.2
+ARG NIX_VERSION=2.36.1
 
 # ── go-cache-plugin: built from source (upstream publishes no binary
 # releases). CROSS-compiled on the build platform: the previous form
@@ -69,7 +76,7 @@ ARG NIX_VERSION=2.35.2
 # 139s native. CGO is off, so Go cross-compiles for free. Version
 # pinned — @latest in a Dockerfile is unrepeatable supply chain.
 # renovate: datasource=docker depName=golang
-FROM --platform=$BUILDPLATFORM golang:1.27 AS gocache
+FROM --platform=$BUILDPLATFORM golang:1.27@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS gocache
 ARG TARGETARCH
 # Built through a throwaway wrapper module, NOT `go install ...@v0.1.1`:
 # v0.1.1 ships creachadair/atomicfile v0.3.7, whose WriteAll renamed the
@@ -86,12 +93,17 @@ ARG TARGETARCH
 # a commit pin must not be bumped by a bot).
 # The json pin is the commit (go resolves it to the pseudo-version).
 # go build, unlike go install, takes -o, so no GOBIN/linux_$GOARCH dance.
+# golang.org/x/mod and x/net are raised above what the pinned commit asks
+# for, to their releases without known high or critical findings; drop them
+# once a tagged upstream release requires at least these.
 RUN mkdir -p /out /w && cd /w \
  && go mod init gocacheplugin \
  && CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH \
     go get \
       github.com/tailscale/go-cache-plugin/cmd/go-cache-plugin@3031b5d01c50 \
       github.com/go-json-experiment/json@c27c302e5fc3 \
+      golang.org/x/mod@v0.40.0 \
+      golang.org/x/net@v0.64.0 \
  && CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH \
     go build -trimpath -o /out/go-cache-plugin \
       github.com/tailscale/go-cache-plugin/cmd/go-cache-plugin
@@ -165,18 +177,26 @@ COPY --chmod=0755 runner-extra-ca.sh /usr/local/bin/runner-extra-ca
 # matching release tag. semver versioning so the -dind / -windowsservercore
 # tags are read as prereleases and ignored.
 # renovate: datasource=docker depName=docker versioning=semver
-ARG DOCKER_VERSION=29.8.0
+ARG DOCKER_VERSION=29.10.2
 # renovate: datasource=github-releases depName=docker/buildx
-ARG BUILDX_VERSION=v0.37.1
+ARG BUILDX_VERSION=v0.39.1
 RUN ARCH=$(dpkg --print-architecture) \
  && DOCKER_ARCH=$([ "$ARCH" = "arm64" ] && echo aarch64 || echo x86_64) \
- && curl -fsSL -o /tmp/docker.tgz "https://download.docker.com/linux/static/stable/${DOCKER_ARCH}/docker-${DOCKER_VERSION}.tgz" \
- && tar -xz -C /tmp -f /tmp/docker.tgz docker/docker \
- && mv /tmp/docker/docker /usr/local/bin/docker \
- && rm -rf /tmp/docker /tmp/docker.tgz \
+ && cd /tmp \
+ && F="docker-${DOCKER_VERSION}.tgz" \
+ && curl -fsSLO "https://download.docker.com/linux/static/stable/${DOCKER_ARCH}/${F}" \
+ && curl -fsSLO "https://download.docker.com/linux/static/stable/${DOCKER_ARCH}/${F}.sha256" \
+ && sha256sum -c "${F}.sha256" \
+ && tar -xzf "${F}" docker/docker \
+ && mv docker/docker /usr/local/bin/docker \
+ && rm -rf docker "${F}" "${F}.sha256" \
+ && B="buildx-${BUILDX_VERSION}.linux-${ARCH}" \
+ && curl -fsSLO "https://github.com/docker/buildx/releases/download/${BUILDX_VERSION}/${B}" \
+ && curl -fsSL -o buildx-checksums.txt "https://github.com/docker/buildx/releases/download/${BUILDX_VERSION}/checksums.txt" \
+ && awk -v f="*${B}" '$2 == f' buildx-checksums.txt | grep . | sha256sum -c - \
  && mkdir -p /usr/local/lib/docker/cli-plugins \
- && curl -fsSL -o /usr/local/lib/docker/cli-plugins/docker-buildx "https://github.com/docker/buildx/releases/download/${BUILDX_VERSION}/buildx-${BUILDX_VERSION}.linux-${ARCH}" \
- && chmod +x /usr/local/lib/docker/cli-plugins/docker-buildx \
+ && install -m 0755 "${B}" /usr/local/lib/docker/cli-plugins/docker-buildx \
+ && rm -f "${B}" buildx-checksums.txt \
  && docker --version \
  && docker buildx version
 
@@ -221,7 +241,7 @@ RUN ARCH=$(dpkg --print-architecture) \
 # also lists the .deb and .rpm of each architecture). `grep .` fails the
 # build on no match. The token is the job's (GH_TOKEN); the image holds none.
 # renovate: datasource=github-releases depName=cli/cli
-ARG GH_VERSION=2.103.3
+ARG GH_VERSION=2.108.0
 RUN ARCH=$(dpkg --print-architecture) \
  && F="gh_${GH_VERSION}_linux_${ARCH}.tar.gz" \
  && cd /tmp \
@@ -239,11 +259,15 @@ RUN ARCH=$(dpkg --print-architecture) \
 # refuses even for root) and downloads an arch-opaque URL — useless
 # under a QEMU multi-arch build.
 # renovate: datasource=github-releases depName=jetify-com/devbox
-ARG DEVBOX_VERSION=0.18.5
+ARG DEVBOX_VERSION=0.23.2
 RUN ARCH=$(dpkg --print-architecture) \
- && curl -fsSL -o /tmp/devbox.tgz "https://github.com/jetify-com/devbox/releases/download/${DEVBOX_VERSION}/devbox_${DEVBOX_VERSION}_linux_${ARCH}.tar.gz" \
- && tar -xz -C /usr/local/bin -f /tmp/devbox.tgz devbox \
- && rm /tmp/devbox.tgz \
+ && F="devbox_${DEVBOX_VERSION}_linux_${ARCH}.tar.gz" \
+ && cd /tmp \
+ && curl -fsSLO "https://github.com/jetify-com/devbox/releases/download/${DEVBOX_VERSION}/${F}" \
+ && curl -fsSL -o devbox-checksums.txt "https://github.com/jetify-com/devbox/releases/download/${DEVBOX_VERSION}/checksums.txt" \
+ && awk -v f="${F}" '$2 == f' devbox-checksums.txt | grep . | sha256sum -c - \
+ && tar -xzf "${F}" -C /usr/local/bin devbox \
+ && rm -f "${F}" devbox-checksums.txt \
  && devbox version
 
 # sluisctl (truvity/sluis's CLI). Jobs call it directly (token exchange,
@@ -272,7 +296,7 @@ RUN ARCH=$(dpkg --print-architecture) \
 # file that was never downloaded. `grep .` fails the build on no match.
 #
 # renovate: datasource=github-releases depName=truvity/sluis
-ARG SLUISCTL_VERSION=1.87.0
+ARG SLUISCTL_VERSION=1.91.0
 RUN ARCH=$(dpkg --print-architecture) \
  && cd /tmp \
  && curl -fsSLO "https://github.com/truvity/sluis/releases/download/v${SLUISCTL_VERSION}/checksums.txt" \
@@ -331,7 +355,17 @@ ENV USER=runner \
 # so the value comes from the global ARG or the caller's --build-arg.
 ARG NIX_SUBSTITUTERS
 ARG NIX_VERSION
-RUN sh <(curl -fsSL "https://releases.nixos.org/nix/nix-${NIX_VERSION}/install") --no-daemon \
+# The installer script is checked against the .sha256 published beside it;
+# the script itself carries the hash of the per-architecture tarball it
+# downloads and refuses one that differs.
+RUN mkdir /tmp/nix-install \
+ && cd /tmp/nix-install \
+ && curl -fsSLO "https://releases.nixos.org/nix/nix-${NIX_VERSION}/install" \
+ && curl -fsSLO "https://releases.nixos.org/nix/nix-${NIX_VERSION}/install.sha256" \
+ && echo "$(cat install.sha256)  install" | sha256sum -c - \
+ && sh ./install --no-daemon \
+ && cd /home/runner \
+ && rm -rf /tmp/nix-install \
  && mkdir -p /home/runner/.config/nix \
  && printf '%s\n' \
       'experimental-features = nix-command flakes' \
