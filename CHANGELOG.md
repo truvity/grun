@@ -6,6 +6,10 @@ Tags `vX.Y.Z` version the repository. The Go module
 `github.com/truvity/grun/cdk/config` is versioned by its own tags,
 `cdk/config/vX.Y.Z`.
 
+## v0.4.4
+
+- Dependency updates.
+
 ## v0.4.3
 
 - **Runner image: newer tools, to clear fixable critical and high findings.** docker 29.10.2, buildx v0.39.1, devbox 0.23.1, gh 2.108.0, sluisctl 1.91.0, nix 2.36.1; go-cache-plugin is built with `golang.org/x/mod` v0.40.0 and `x/net` v0.64.0. The base images are pinned by tag and index digest, and every downloaded tool is checked against its publisher's checksum file.
