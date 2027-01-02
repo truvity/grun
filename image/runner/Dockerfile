@@ -259,7 +259,7 @@ RUN ARCH=$(dpkg --print-architecture) \
 # refuses even for root) and downloads an arch-opaque URL — useless
 # under a QEMU multi-arch build.
 # renovate: datasource=github-releases depName=jetify-com/devbox
-ARG DEVBOX_VERSION=0.23.1
+ARG DEVBOX_VERSION=0.23.3
 RUN ARCH=$(dpkg --print-architecture) \
  && F="devbox_${DEVBOX_VERSION}_linux_${ARCH}.tar.gz" \
  && cd /tmp \
@@ -296,7 +296,7 @@ RUN ARCH=$(dpkg --print-architecture) \
 # file that was never downloaded. `grep .` fails the build on no match.
 #
 # renovate: datasource=github-releases depName=truvity/sluis
-ARG SLUISCTL_VERSION=1.91.0
+ARG SLUISCTL_VERSION=1.93.0
 RUN ARCH=$(dpkg --print-architecture) \
  && cd /tmp \
  && curl -fsSLO "https://github.com/truvity/sluis/releases/download/v${SLUISCTL_VERSION}/checksums.txt" \
